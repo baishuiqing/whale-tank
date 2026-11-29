@@ -1508,6 +1508,10 @@ select.text-input{
             <input class="text-input" id="setSearchKey" type="password" placeholder="Tavily（tvly-）或 SerpAPI Key（可选）" autocomplete="off" spellcheck="false">
             <p class="hint">填了之后，🔍 搜到的东西会以卡片消息放进聊天。tvly- 开头的 Key 自动走 Tavily（浏览器可直连）；SerpAPI 的 Key 不允许浏览器直连，会按「本机代理 → 直连 → 公共中转」依次尝试，想搜得稳就双击工作区的「启动搜索代理.bat」。</p>
           </div>
+          <div class="row">
+            <div><p class="r-label">知乎优先</p><p class="r-sub">中文内容先搜知乎，搜不到再自动回退全网</p></div>
+            <label class="switch"><input type="checkbox" id="setZhihu"><span class="track"><i class="thumb"></i></span></label>
+          </div>
           <div class="field">
             <label for="setImageKey">生图 / 视觉 API Key</label>
             <input class="text-input" id="setImageKey" type="password" placeholder="智谱 Key（可选）" autocomplete="off" spellcheck="false">
@@ -1855,7 +1859,7 @@ select.text-input{
    数据全部存在 localStorage；API 直连，失败时回落到本地小剧本。
    ============================================================ */
 
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const LS_KEY = 'whale_tank_v1';
 const MAX_HISTORY = 200;
 const DEFAULT_API_URL = 'https://api.deepseek.com/anthropic/messages';
@@ -2391,7 +2395,8 @@ function defaults() {
       imageUrl: '',
       ttsKey: '',
       speak: false,
-      searchKey: ''
+      searchKey: '',
+      zhihuFirst: true
     },
     mood: 100,
     affection: { level: 1, exp: 0, dead: false, apologies: 0, lastUserAt: 0 },
@@ -2489,6 +2494,7 @@ function applyRawState(raw) {
   s.autoMemory = typeof rs.autoMemory === 'boolean' ? rs.autoMemory : true;
   s.stickerAuto = typeof rs.stickerAuto === 'boolean' ? rs.stickerAuto : true;
   s.stickerGen = typeof rs.stickerGen === 'boolean' ? rs.stickerGen : true;
+  s.zhihuFirst = typeof rs.zhihuFirst === 'boolean' ? rs.zhihuFirst : true;
 
   // 从旧版默认人设平滑升级到「乖巧黏人」版；用户自己改过名字/设定等内容的不动
   const OLD_ORIGIN = '从一只旧鱼缸里醒来的鲸鱼娘。记得的第一件事，是有人趴在玻璃外面看她。';
@@ -5025,43 +5031,60 @@ function isTavilyKey(key) {
   return /^tvly-/i.test(String(key || '').trim());
 }
 async function fetchSearchResults(q, key, signal) {
-  let attempts;
-  if (isTavilyKey(key)) {
-    // Tavily 官方支持浏览器 CORS，直连即可；本机代理作备用通道
-    const payload = JSON.stringify({ query: q, max_results: 5, include_answer: false });
-    const headers = { 'content-type': 'application/json', authorization: 'Bearer ' + key };
-    attempts = [
-      { url: 'https://api.tavily.com/search', opts: { method: 'POST', headers, body: payload, signal } },
-      { url: 'http://127.0.0.1:8787/tavily', opts: { method: 'POST', headers, body: payload, signal } }
-    ];
-  } else {
-    // SerpAPI 官方不支持浏览器 CORS：本机代理 → 直连 → 公共 CORS 中转
-    const target = 'https://serpapi.com/search.json?engine=google&hl=zh-cn&gl=cn&num=5&q='
-      + encodeURIComponent(q) + '&api_key=' + encodeURIComponent(key);
-    attempts = [
-      { url: 'http://127.0.0.1:8787/search?engine=google&hl=zh-cn&gl=cn&num=5&q='
-        + encodeURIComponent(q) + '&api_key=' + encodeURIComponent(key), opts: { signal } },
-      { url: target, opts: { signal } },
-      { url: 'https://api.allorigins.win/raw?url=' + encodeURIComponent(target), opts: { signal } },
-      { url: 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(target), opts: { signal } }
-    ];
-  }
-  let data = null;
-  let lastErrText = '';
-  for (const a of attempts) {
-    try {
-      const res = await fetch(a.url, a.opts);
-      try { data = await res.json(); } catch (e) { data = null; }
-      if (res.ok && data && !data.error) return data;
-      lastErrText = (data && data.error) || ('HTTP ' + res.status);
-      data = null;
-    } catch (e) {
-      if (e.name === 'AbortError') throw e;
-      lastErrText = e.message || String(e);
-      data = null;
+  const attemptAll = async (restrict) => {
+    let attempts;
+    if (isTavilyKey(key)) {
+      // Tavily 官方支持浏览器 CORS，直连即可；本机代理作备用通道
+      const body = { query: q, max_results: 5, include_answer: false };
+      if (restrict) body.include_domains = ['zhihu.com'];
+      const payload = JSON.stringify(body);
+      const headers = { 'content-type': 'application/json', authorization: 'Bearer ' + key };
+      attempts = [
+        { url: 'https://api.tavily.com/search', opts: { method: 'POST', headers, body: payload, signal } },
+        { url: 'http://127.0.0.1:8787/tavily', opts: { method: 'POST', headers, body: payload, signal } }
+      ];
+    } else {
+      // SerpAPI 官方不支持浏览器 CORS：本机代理 → 直连 → 公共 CORS 中转
+      const qq = restrict ? (q + ' site:zhihu.com') : q;
+      const target = 'https://serpapi.com/search.json?engine=google&hl=zh-cn&gl=cn&num=5&q='
+        + encodeURIComponent(qq) + '&api_key=' + encodeURIComponent(key);
+      attempts = [
+        { url: 'http://127.0.0.1:8787/search?engine=google&hl=zh-cn&gl=cn&num=5&q='
+          + encodeURIComponent(qq) + '&api_key=' + encodeURIComponent(key), opts: { signal } },
+        { url: target, opts: { signal } },
+        { url: 'https://api.allorigins.win/raw?url=' + encodeURIComponent(target), opts: { signal } },
+        { url: 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(target), opts: { signal } }
+      ];
     }
+    let data = null;
+    let lastErrText = '';
+    for (const a of attempts) {
+      try {
+        const res = await fetch(a.url, a.opts);
+        try { data = await res.json(); } catch (e) { data = null; }
+        if (res.ok && data && !data.error) return data;
+        lastErrText = (data && data.error) || ('HTTP ' + res.status);
+        data = null;
+      } catch (e) {
+        if (e.name === 'AbortError') throw e;
+        lastErrText = e.message || String(e);
+        data = null;
+      }
+    }
+    throw new Error(lastErrText || '所有通道都失败了');
+  };
+
+  // 知乎优先：中文内容质量高；知乎搜不到（少于 2 条）自动回退全网
+  if (state.settings.zhihuFirst === false) return attemptAll(false);
+  try {
+    const zhihuData = await attemptAll(true);
+    if (searchItemsFrom(zhihuData).length >= 2) return zhihuData;
+    const webData = await attemptAll(false).catch(() => null);
+    return webData && searchItemsFrom(webData).length > searchItemsFrom(zhihuData).length ? webData : zhihuData;
+  } catch (e) {
+    if (e.name === 'AbortError') throw e;
+    return attemptAll(false);
   }
-  throw new Error(lastErrText || '所有通道都失败了');
 }
 async function doSearch(query) {
   const q = String(query || '').trim();
@@ -5347,7 +5370,7 @@ function syncSettingsUI() {
   const checks = {
     setEmoji: s.emoji, setSass: s.sass, setShowBack: s.showBack, setDarkMode: s.dark,
     setProactive: s.proactive, setSpeak: s.speak,
-    setQuiet: s.quietOn !== false,
+    setQuiet: s.quietOn !== false, setZhihu: s.zhihuFirst !== false,
     setStickerAuto: s.stickerAuto, setStickerGen: s.stickerGen
   };
   Object.keys(checks).forEach((id) => {
@@ -5453,6 +5476,7 @@ function bindSettings() {
   const checkBindings = [
     ['setEmoji', 'emoji'], ['setSass', 'sass'], ['setShowBack', 'showBack'], ['setDarkMode', 'dark'],
     ['setProactive', 'proactive'], ['setSpeak', 'speak'], ['setQuiet', 'quietOn'],
+    ['setZhihu', 'zhihuFirst'],
     ['setStickerAuto', 'stickerAuto'], ['setStickerGen', 'stickerGen']
   ];
   checkBindings.forEach(([id, key]) => {
