@@ -1859,7 +1859,7 @@ select.text-input{
    数据全部存在 localStorage；API 直连，失败时回落到本地小剧本。
    ============================================================ */
 
-const VERSION = '2.3.0';
+const VERSION = '2.3.1';
 const LS_KEY = 'whale_tank_v1';
 const MAX_HISTORY = 200;
 const DEFAULT_API_URL = 'https://api.deepseek.com/anthropic/messages';
@@ -2411,7 +2411,8 @@ function defaults() {
     customStickers: [],
     hiddenStickers: [],
     reminders: [],
-    streak: { days: 0, last: '' }
+    streak: { days: 0, last: '' },
+    savedAt: 0
   };
 }
 function num(value, fallback, min, max) {
@@ -2588,6 +2589,7 @@ function applyRawState(raw) {
     days: Math.round(num(rstreak.days, 0, 0, 3650)),
     last: typeof rstreak.last === 'string' ? rstreak.last.slice(0, 10) : ''
   };
+  base.savedAt = num(raw.savedAt, 0, 0, 8640000000000);
   return base;
 }
 
@@ -2741,7 +2743,9 @@ const ui = {
 function saveNow() {
   if (isResetting) return true;
   const full = stateForStorage();
+  full.savedAt = Date.now();
   idbSet(full);
+  backupKeys();
   try {
     localStorage.setItem(LS_KEY, JSON.stringify(full));
     return true;
@@ -2772,6 +2776,29 @@ function saveNow() {
 function save() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(saveNow, 180);
+}
+
+/* ============ Key 保险（v2.3.1） ============
+   API Key 单独冗余备份一份：主存档被别处覆盖/裁剪导致 Key 变空时，
+   下次打开自动从备份恢复，不用重新手填。 */
+const KEY_BACKUP_LS = 'whale_tank_keys';
+function backupKeys() {
+  try {
+    const s = state.settings;
+    if (!s.apiKey && !s.imageKey && !s.searchKey && !s.ttsKey) return; // 全空说明可能是被覆盖，不覆盖旧备份
+    localStorage.setItem(KEY_BACKUP_LS, JSON.stringify({
+      apiKey: s.apiKey, imageKey: s.imageKey, searchKey: s.searchKey, ttsKey: s.ttsKey, at: Date.now()
+    }));
+  } catch (e) { /* ignore */ }
+}
+function restoreKeys() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(KEY_BACKUP_LS) || 'null');
+    if (!raw || typeof raw !== 'object') return;
+    ['apiKey', 'imageKey', 'searchKey', 'ttsKey'].forEach((k) => {
+      if (!state.settings[k] && typeof raw[k] === 'string' && raw[k]) state.settings[k] = raw[k];
+    });
+  } catch (e) { /* ignore */ }
 }
 
 /* ============ IndexedDB 主存（v2.0） ============
@@ -2827,8 +2854,7 @@ function idbClear() {
     } catch (e) { resolve(false); }
   }));
 }
-function stateForLsMirror(full) {
-  const copy = full; // 传入的已经是独立副本
+function stateForLsMirror(full) {  const copy = full; // 传入的已经是独立副本
   if (Array.isArray(copy.history) && copy.history.length > 40) {
     const keepFrom = copy.history.length - 40;
     copy.history = copy.history.map((m, i) => {
@@ -2840,19 +2866,19 @@ function stateForLsMirror(full) {
   }
   return copy;
 }
-/* 启动时用 IndexedDB 里的完整存档覆盖首屏镜像（按最后活跃时间防回退） */
+/* 启动时用 IndexedDB 里的完整存档覆盖首屏镜像（按保存时间/最后活跃时间防回退） */
 async function bootMergeIdb() {
   const lenAtBoot = state.history.length;
-  const actAtBoot = state.lastActive;
+  const actAtBoot = Math.max(Number(state.lastActive) || 0, Number(state.savedAt) || 0);
   let rec = null;
   try { rec = await idbGet(); } catch (e) { rec = null; }
   if (!rec || typeof rec !== 'object') {
     idbSet(stateForStorage()); // 旧存档迁移进 IndexedDB
     return;
   }
-  if (state.history.length !== lenAtBoot || state.lastActive !== actAtBoot) return; // 期间用户已经交互，别覆盖
-  const recAct = Number(rec.lastActive) || 0;
-  if (recAct && recAct <= actAtBoot) return;
+  if (state.history.length !== lenAtBoot || Math.max(Number(state.lastActive) || 0, Number(state.savedAt) || 0) !== actAtBoot) return; // 期间用户已经交互，别覆盖
+  const recTime = Math.max(Number(rec.lastActive) || 0, Number(rec.savedAt) || 0);
+  if (recTime && recTime <= actAtBoot) return;
   state = applyRawState(rec);
   applyTheme();
   renderStickers();
@@ -2868,8 +2894,9 @@ function adoptExternalState() {
   let raw = null;
   try { raw = JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch (e) { raw = null; }
   if (!raw || typeof raw !== 'object') return;
-  const recAct = Number(raw.lastActive) || 0;
-  if (!recAct || recAct <= (Number(state.lastActive) || 0)) return;
+  const recTime = Math.max(Number(raw.lastActive) || 0, Number(raw.savedAt) || 0);
+  const localTime = Math.max(Number(state.lastActive) || 0, Number(state.savedAt) || 0);
+  if (!recTime || recTime <= localTime) return;
   const ae = document.activeElement;
   if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') && ui.settingsPage.classList.contains('open')) return;
   state = applyRawState(raw);
@@ -5612,6 +5639,7 @@ function bindSettings() {
         clearTimeout(proactiveTimer);
         clearTimeout(saveTimer);
         try { localStorage.removeItem(LS_KEY); } catch (e) { /* ignore */ }
+        try { localStorage.removeItem(KEY_BACKUP_LS); } catch (e) { /* ignore */ }
         idbClear().finally(() => location.reload());
       }
     });
@@ -6452,6 +6480,7 @@ function updateSendState() {
    启动
    ============================================================ */
 function init() {
+  restoreKeys();
   applyTheme();
   renderStickers();
   bindSettings();
