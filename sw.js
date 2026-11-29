@@ -1,6 +1,6 @@
 // 大肥鱼的鱼缸 · Service Worker
 // 换版本时改 VERSION；页面会提示用户刷新，刷新后加载新缓存。
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const CACHE = 'whale-tank-' + VERSION;
 const ASSETS = [
   './',
